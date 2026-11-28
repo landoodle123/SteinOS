@@ -1,0 +1,34 @@
+
+# Generated ISO images
+*.iso
+*.iso.hybrid
+*.img
+*.img.gz
+
+# live-build generated directories
+/chroot/
+/binary/
+/cache/
+/.build/
+/build/
+
+# live-build generated artifacts
+/live-image-*/
+*.filesystem
+*.filesystem.packages
+*.filesystem.size
+*.manifest
+*.packages
+*.contents
+*.list.chroot
+
+# Build logs
+build.log
+*.log
+
+# Temporary files
+*.tmp
+*.swp
+*.swo
+*~
+.DS_Store

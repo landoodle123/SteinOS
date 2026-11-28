@@ -1,0 +1,8 @@
+NAME="SteinOS"
+PRETTY_NAME="SteinOS 0.2 (Debian GNU/Linux 13)"
+ID=steinos
+ID_LIKE=debian
+VERSION="0.2"
+VERSION_ID="0.2"
+VERSION_CODENAME=trixie
+DEBIAN_CODENAME=trixie

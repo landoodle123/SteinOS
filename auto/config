@@ -1,0 +1,3 @@
+#!/bin/sh
+lb config noauto --distribution trixie --initsystem sysvinit --architectures amd64 --binary-images iso-hybrid --bootappend-live "boot=live components init=/sbin/openrc-init rw"
+
