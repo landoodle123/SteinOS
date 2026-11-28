@@ -5,6 +5,8 @@
 *.img
 *.img.gz
 
+# Disk images
+*.qcow2
 # live-build generated directories
 /chroot/
 /binary/
