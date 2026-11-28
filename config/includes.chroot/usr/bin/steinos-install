@@ -1,0 +1,583 @@
+
+#!/usr/bin/env bash
+
+# SteinOS Installer
+# Version 0.2
+# Part of SteinOS 0.3
+# Debian GNU/Linux 13 (Trixie)
+
+set -Eeuo pipefail
+
+VERSION="0.2"
+DISTRO="SteinOS"
+CODENAME="trixie"
+OS_VERSION="0.3"
+HOSTNAME_DEFAULT="steinos"
+TARGET="/mnt/steinos"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+CYAN='\033[0;36m'
+RESET='\033[0m'
+
+MOUNTED=false
+DISK=""
+EFI_PART=""
+ROOT_PART=""
+UEFI=false
+
+die() {
+    echo -e "${RED}ERROR: $*${RESET}" >&2
+    exit 1
+}
+
+info() {
+    echo -e "${CYAN}[*] $*${RESET}"
+}
+
+success() {
+    echo -e "${GREEN}[+] $*${RESET}"
+}
+
+cleanup() {
+    local rc=$?
+
+    if mountpoint -q "$TARGET"; then
+        umount -R "$TARGET" || {
+            echo "WARNING: Could not completely unmount $TARGET" >&2
+        }
+    fi
+
+    if [[ "$rc" -ne 0 ]]; then
+        echo
+        echo "Installation did not complete successfully."
+        echo "The target disk may contain a partially installed system."
+    fi
+}
+
+trap cleanup EXIT
+
+on_error() {
+    local rc=$?
+    echo -e "${RED}Installation failed near line ${BASH_LINENO[0]} (exit code $rc).${RESET}" >&2
+    exit "$rc"
+}
+
+trap on_error ERR
+
+clear
+
+cat <<'EOF'
+  _____ _       _       ___  ____
+ / ____| |     (_)     / _ \/ __ \
+| (___ | |_ ___ _ _ __| | | |  / _/
+ \___ \| __/ _ \ | '_ \ | | | | |
+ ____) | ||  __/ | | | | |_| | |__| |
+|_____/ \__\___|_|_| |_|\___/ \____/
+
+       SteinOS Installer
+EOF
+
+echo
+echo "Installer version: $VERSION"
+echo "Target OS: SteinOS $OS_VERSION"
+echo "Base system: Debian GNU/Linux 13 (Trixie)"
+echo
+
+# --------------------------------------------------
+# Prerequisite checks
+# --------------------------------------------------
+
+[[ "$EUID" -eq 0 ]] || die "Run this installer as root."
+
+REQUIRED_COMMANDS=(
+    lsblk
+    findmnt
+    debootstrap
+    parted
+    wipefs
+    mkfs.fat
+    mkfs.ext4
+    blkid
+    mount
+    umount
+    chroot
+    partprobe
+    udevadm
+    systemctl
+    swapon
+    readlink
+)
+
+for cmd in "${REQUIRED_COMMANDS[@]}"; do
+    command -v "$cmd" >/dev/null 2>&1 ||
+        die "Required command is missing: $cmd"
+done
+
+ARCH="$(dpkg --print-architecture)"
+
+[[ "$ARCH" == "amd64" ]] ||
+    die "Unsupported architecture: $ARCH"
+
+if [[ -d /sys/firmware/efi ]]; then
+    UEFI=true
+fi
+
+info "Architecture: $ARCH"
+info "Firmware mode: $([[ "$UEFI" == true ]] && echo UEFI || echo BIOS)"
+
+# --------------------------------------------------
+# Check network connectivity
+# --------------------------------------------------
+
+info "Checking network connectivity..."
+
+if ! curl -fsSI --max-time 10 https://deb.debian.org/ >/dev/null; then
+    die "Cannot reach deb.debian.org. Check your network connection."
+fi
+
+# --------------------------------------------------
+# Identify protected disks
+# --------------------------------------------------
+
+get_parent_disk() {
+    local device="$1"
+
+    [[ -b "$device" ]] || return 0
+
+    lsblk -s -nrpo NAME,TYPE "$device" |
+        awk '$2 == "disk" { result=$1 } END { print result }'
+}
+
+PROTECTED_DISKS=()
+
+# Protect the disk containing the live installation medium.
+LIVE_SOURCE="$(findmnt -nro SOURCE /run/live/medium 2>/dev/null || true)"
+
+if [[ "$LIVE_SOURCE" == /dev/* ]]; then
+    LIVE_DISK="$(get_parent_disk "$LIVE_SOURCE")"
+
+    if [[ -n "$LIVE_DISK" ]]; then
+        PROTECTED_DISKS+=("$(readlink -f "$LIVE_DISK")")
+    fi
+fi
+
+# Protect the disk containing the running root filesystem, when identifiable.
+ROOT_SOURCE="$(findmnt -nro SOURCE / 2>/dev/null || true)"
+
+if [[ "$ROOT_SOURCE" == /dev/* ]]; then
+    SYSTEM_DISK="$(get_parent_disk "$ROOT_SOURCE")"
+
+    if [[ -n "$SYSTEM_DISK" ]]; then
+        PROTECTED_DISKS+=("$(readlink -f "$SYSTEM_DISK")")
+    fi
+fi
+
+# --------------------------------------------------
+# Disk selection
+# --------------------------------------------------
+
+echo
+echo "Available installation disks:"
+echo
+
+lsblk -d -o PATH,SIZE,MODEL,TYPE
+
+echo
+read -rp "Enter installation disk (example: /dev/vda): " DISK
+
+[[ -b "$DISK" ]] || die "Invalid block device."
+
+DISK="$(readlink -f "$DISK")"
+
+[[ "$(lsblk -dn -o TYPE "$DISK")" == "disk" ]] ||
+    die "Selected device is not a whole disk."
+
+for protected in "${PROTECTED_DISKS[@]}"; do
+    [[ "$DISK" != "$protected" ]] ||
+        die "Selected disk contains the live or running system."
+done
+
+# Refuse disks with mounted filesystems.
+if lsblk -nrpo MOUNTPOINTS "$DISK" | grep -q '[^[:space:]]'; then
+    die "Selected disk has mounted filesystems. Unmount them before continuing."
+fi
+
+# Refuse disks currently used for swap.
+while read -r swap_device; do
+    [[ -n "$swap_device" ]] || continue
+
+    swap_disk="$(get_parent_disk "$swap_device")"
+
+    if [[ -n "$swap_disk" && "$(readlink -f "$swap_disk")" == "$DISK" ]]; then
+        die "Selected disk is currently being used for swap."
+    fi
+done < <(swapon --show --noheadings --raw --output NAME)
+
+# Require at least 4 GiB.
+DISK_BYTES="$(lsblk -bnd -o SIZE "$DISK")"
+
+(( DISK_BYTES >= 4294967296 )) ||
+    die "Selected disk is smaller than 4 GiB."
+
+echo
+echo "Selected disk:"
+lsblk -o PATH,SIZE,MODEL,TYPE "$DISK"
+
+echo
+echo "WARNING: ALL DATA ON $DISK WILL BE PERMANENTLY DESTROYED."
+echo "This installer creates a new GPT partition table."
+echo
+
+read -rp "Type ERASE to continue: " CONFIRM
+
+[[ "$CONFIRM" == "ERASE" ]] ||
+    die "Installation cancelled."
+
+# --------------------------------------------------
+# Collect system configuration
+# --------------------------------------------------
+
+echo
+read -rp "Hostname [$HOSTNAME_DEFAULT]: " HOSTNAME
+HOSTNAME="${HOSTNAME:-$HOSTNAME_DEFAULT}"
+
+[[ "$HOSTNAME" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]*$ ]] ||
+    die "Invalid hostname."
+
+read -rp "Username: " USERNAME
+
+[[ "$USERNAME" =~ ^[a-z_][a-z0-9_-]*$ ]] ||
+    die "Invalid username."
+
+echo
+echo "The installer will now erase $DISK and install SteinOS."
+read -rp "Type INSTALL to begin: " FINAL_CONFIRM
+
+[[ "$FINAL_CONFIRM" == "INSTALL" ]] ||
+    die "Installation cancelled."
+
+# --------------------------------------------------
+# Partition naming
+# --------------------------------------------------
+
+if [[ "$DISK" =~ (nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$ ]]; then
+    PART_SUFFIX="p"
+else
+    PART_SUFFIX=""
+fi
+
+EFI_PART="${DISK}${PART_SUFFIX}1"
+ROOT_PART="${DISK}${PART_SUFFIX}2"
+
+# --------------------------------------------------
+# Partition disk
+# --------------------------------------------------
+
+info "Preparing installation disk..."
+
+mkdir -p "$TARGET"
+
+wipefs --all --force "$DISK"
+
+parted -s "$DISK" mklabel gpt
+
+if [[ "$UEFI" == true ]]; then
+    info "Creating UEFI partition layout..."
+
+    parted -s "$DISK" mkpart ESP fat32 1MiB 513MiB
+    parted -s "$DISK" set 1 esp on
+    parted -s "$DISK" mkpart root ext4 513MiB 100%
+else
+    info "Creating BIOS partition layout..."
+
+    parted -s "$DISK" mkpart bios-grub 1MiB 3MiB
+    parted -s "$DISK" set 1 bios_grub on
+    parted -s "$DISK" mkpart root ext4 3MiB 100%
+fi
+
+partprobe "$DISK"
+udevadm settle
+
+for attempt in {1..10}; do
+    [[ -b "$ROOT_PART" ]] && break
+    sleep 1
+done
+
+[[ -b "$ROOT_PART" ]] ||
+    die "Could not detect the new root partition."
+
+if [[ "$UEFI" == true ]]; then
+    [[ -b "$EFI_PART" ]] ||
+        die "Could not detect the EFI partition."
+fi
+
+# --------------------------------------------------
+# Format partitions
+# --------------------------------------------------
+
+info "Formatting partitions..."
+
+if [[ "$UEFI" == true ]]; then
+    mkfs.fat -F32 -n STEINOS_EFI "$EFI_PART"
+fi
+
+mkfs.ext4 -F -L STEINOS_ROOT "$ROOT_PART"
+
+# --------------------------------------------------
+# Mount target filesystem
+# --------------------------------------------------
+
+info "Mounting target filesystem..."
+
+mount "$ROOT_PART" "$TARGET"
+
+if [[ "$UEFI" == true ]]; then
+    mkdir -p "$TARGET/boot/efi"
+    mount "$EFI_PART" "$TARGET/boot/efi"
+fi
+
+# --------------------------------------------------
+# Install base Debian system
+# --------------------------------------------------
+
+info "Installing Debian Trixie base system..."
+
+debootstrap \
+    --arch=amd64 \
+    --components=main \
+    "$CODENAME" \
+    "$TARGET" \
+    https://deb.debian.org/debian
+
+# --------------------------------------------------
+# Configure APT
+# --------------------------------------------------
+
+info "Configuring package repositories..."
+
+cat > "$TARGET/etc/apt/sources.list" <<'EOF'
+deb https://deb.debian.org/debian trixie main
+deb https://security.debian.org/debian-security trixie-security main
+deb https://deb.debian.org/debian trixie-updates main
+EOF
+
+# --------------------------------------------------
+# Configure system identity
+# --------------------------------------------------
+
+echo "$HOSTNAME" > "$TARGET/etc/hostname"
+
+cat > "$TARGET/etc/hosts" <<EOF
+127.0.0.1 localhost
+127.0.1.1 $HOSTNAME
+::1 localhost ip6-localhost ip6-loopback
+EOF
+
+cat > "$TARGET/etc/os-release" <<EOF
+NAME="SteinOS"
+PRETTY_NAME="SteinOS $OS_VERSION (Debian GNU/Linux 13)"
+ID=steinos
+ID_LIKE=debian
+VERSION="$OS_VERSION"
+VERSION_ID="$OS_VERSION"
+VERSION_CODENAME=trixie
+DEBIAN_CODENAME=trixie
+EOF
+
+cat > "$TARGET/etc/issue" <<EOF
+SteinOS $OS_VERSION
+Based on Debian GNU/Linux 13 (Trixie)
+
+Kernel \\r on \\m
+\\n \\l
+EOF
+
+# --------------------------------------------------
+# Configure filesystem table
+# --------------------------------------------------
+
+ROOT_UUID="$(blkid -s UUID -o value "$ROOT_PART")"
+
+cat > "$TARGET/etc/fstab" <<EOF
+UUID=$ROOT_UUID / ext4 defaults,noatime 0 1
+EOF
+
+if [[ "$UEFI" == true ]]; then
+    EFI_UUID="$(blkid -s UUID -o value "$EFI_PART")"
+
+    cat >> "$TARGET/etc/fstab" <<EOF
+UUID=$EFI_UUID /boot/efi vfat umask=0077 0 1
+EOF
+fi
+
+# --------------------------------------------------
+# Prepare chroot environment
+# --------------------------------------------------
+
+info "Preparing installation environment..."
+
+mount --rbind /dev "$TARGET/dev"
+mount --make-rslave "$TARGET/dev"
+
+mount -t proc proc "$TARGET/proc"
+mount -t sysfs sysfs "$TARGET/sys"
+
+mount --rbind /run "$TARGET/run"
+mount --make-rslave "$TARGET/run"
+
+# Provide working DNS inside the chroot.
+if [[ -e /etc/resolv.conf ]]; then
+    cp -L /etc/resolv.conf "$TARGET/etc/resolv.conf"
+fi
+
+# --------------------------------------------------
+# Install SteinOS packages
+# --------------------------------------------------
+
+info "Installing SteinOS packages..."
+
+chroot "$TARGET" apt-get update
+
+BASE_PACKAGES=(
+    systemd
+    systemd-sysv
+    linux-image-amd64
+    initramfs-tools
+    sudo
+    bash
+    coreutils
+    network-manager
+    fastfetch
+    vim-tiny
+    less
+    iproute2
+    iputils-ping
+    ca-certificates
+    curl
+    locales
+)
+
+BOOT_PACKAGES=(
+    grub-common
+    grub2-common
+)
+
+if [[ "$UEFI" == true ]]; then
+    BOOT_PACKAGES+=(
+        grub-efi-amd64
+        efibootmgr
+    )
+else
+    BOOT_PACKAGES+=(
+        grub-pc
+    )
+fi
+
+# Prevent the BIOS GRUB package from asking which disk to install to.
+if [[ "$UEFI" == false ]]; then
+    echo "grub-pc grub-pc/install_devices multiselect $DISK" |
+        chroot "$TARGET" debconf-set-selections
+
+    echo "grub-pc grub-pc/install_devices_empty boolean false" |
+        chroot "$TARGET" debconf-set-selections
+fi
+
+chroot "$TARGET" apt-get install -y \
+    "${BASE_PACKAGES[@]}" \
+    "${BOOT_PACKAGES[@]}"
+
+# --------------------------------------------------
+# Copy SteinOS branding
+# --------------------------------------------------
+
+info "Installing SteinOS Fastfetch branding..."
+
+mkdir -p "$TARGET/usr/share/fastfetch"
+mkdir -p "$TARGET/etc/skel/.config/fastfetch"
+
+if [[ -f /usr/share/fastfetch/steinos.txt ]]; then
+    install -m 644 \
+        /usr/share/fastfetch/steinos.txt \
+        "$TARGET/usr/share/fastfetch/steinos.txt"
+else
+    echo "WARNING: SteinOS ASCII logo not found in live environment."
+fi
+
+if [[ -f /etc/skel/.config/fastfetch/config.jsonc ]]; then
+    install -m 644 \
+        /etc/skel/.config/fastfetch/config.jsonc \
+        "$TARGET/etc/skel/.config/fastfetch/config.jsonc"
+else
+    echo "WARNING: SteinOS Fastfetch configuration not found."
+fi
+
+# --------------------------------------------------
+# Configure user
+# --------------------------------------------------
+
+info "Creating user account..."
+
+chroot "$TARGET" useradd -m -s /bin/bash "$USERNAME"
+
+echo
+echo "Set a password for $USERNAME:"
+chroot "$TARGET" passwd "$USERNAME"
+
+chroot "$TARGET" usermod -aG sudo "$USERNAME"
+
+# Lock the root account for password-based login.
+chroot "$TARGET" passwd -l root
+
+# --------------------------------------------------
+# Configure networking
+# --------------------------------------------------
+
+info "Enabling NetworkManager..."
+
+chroot "$TARGET" systemctl enable NetworkManager
+
+# --------------------------------------------------
+# Configure bootloader
+# --------------------------------------------------
+
+info "Installing GRUB..."
+
+if [[ "$UEFI" == true ]]; then
+    chroot "$TARGET" grub-install \
+        --target=x86_64-efi \
+        --efi-directory=/boot/efi \
+        --bootloader-id=SteinOS
+else
+    chroot "$TARGET" grub-install \
+        --target=i386-pc \
+        "$DISK"
+fi
+
+chroot "$TARGET" update-grub
+
+# --------------------------------------------------
+# Finalize
+# --------------------------------------------------
+
+info "Finalizing installation..."
+
+chroot "$TARGET" apt-get clean
+
+sync
+
+umount -R "$TARGET"
+
+success "SteinOS installation completed!"
+
+echo
+echo "Installation details:"
+echo "  OS:        SteinOS $OS_VERSION"
+echo "  Base:      Debian GNU/Linux 13 (Trixie)"
+echo "  Hostname:  $HOSTNAME"
+echo "  Username:  $USERNAME"
+echo "  Disk:      $DISK"
+echo "  Firmware:  $([[ "$UEFI" == true ]] && echo UEFI || echo BIOS)"
+echo
+echo "Remove the installation media and reboot."
+echo
