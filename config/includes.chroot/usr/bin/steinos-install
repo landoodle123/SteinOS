@@ -498,8 +498,8 @@ mkdir -p "$TARGET/etc/skel/.config/fastfetch"
 
 if [[ -f /usr/share/fastfetch/steinos.txt ]]; then
     install -m 644 \
-        /usr/share/fastfetch/steinos.txt \
-        "$TARGET/usr/share/fastfetch/steinos.txt"
+        /usr/share/fastfetch/heavy.txt \
+        "$TARGET/usr/share/fastfetch/heavy.txt"
 else
     echo "WARNING: SteinOS ASCII logo not found in live environment."
 fi
